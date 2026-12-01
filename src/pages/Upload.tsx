@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import Navbar from '../components/Navbar'
 import VideoBackground from '../components/VideoBackground'
 import FileUploader from '../components/FileUploader'
@@ -6,15 +6,30 @@ import AnalysisResults from '../components/AnalysisResults'
 import LimitBar from '../components/LimitBar'
 
 // In production, VITE_API_URL points to the Render backend.
-// In dev, it's empty so the Vite proxy handles /api → localhost:3001.
-const API_BASE = import.meta.env.VITE_API_URL || ''
+// In dev, it's empty so the Vite proxy handles /api -> localhost:3001.
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
+
+const HEALTH_TIMEOUT_MS = 35000 // Allow Render cold start (~25-35s) to complete in one request
+const HEALTH_RETRY_DELAY_MS = 3000
+const WARMING_BANNER_DELAY_MS = 1500
+const MAX_WARMING_MS = 75000
+
+type ServerStatus = 'checking' | 'warming' | 'online' | 'offline' | 'misconfigured'
 
 export default function Upload() {
   const [isAnalyzing, setIsAnalyzing] = useState(false)
+  const [streamChars, setStreamChars] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [analysisResult, setAnalysisResult] = useState<string | null>(null)
-  const [serverOnline, setServerOnline] = useState<boolean | null>(null)
+  const [serverStatus, setServerStatus] = useState<ServerStatus>('checking')
+  const [warmingSeconds, setWarmingSeconds] = useState(0)
   const [usageCount, setUsageCount] = useState(0)
+  const [healthCheckNonce, setHealthCheckNonce] = useState(0)
+
+  const retryTimerRef = useRef<number | null>(null)
+  const warmingDelayRef = useRef<number | null>(null)
+  const elapsedTimerRef = useRef<number | null>(null)
+  const activeControllerRef = useRef<AbortController | null>(null)
 
   // === Daily Limit check on mount ===
   useEffect(() => {
@@ -41,30 +56,107 @@ export default function Upload() {
     }
   }, [])
 
-  // === Health check on mount — retries every 10s until server is up ===
+  // === Health check on mount — waits cleanly for Render cold start ===
   useEffect(() => {
     let cancelled = false
-    async function checkHealth() {
-      try {
-        const res = await fetch(`${API_BASE}/api/health`, { signal: AbortSignal.timeout(5000) })
-        if (!cancelled) {
-          setServerOnline(res.ok)
-          if (!res.ok) setTimeout(checkHealth, 10000) // retry if still down
-        }
-      } catch {
-        if (!cancelled) {
-          setServerOnline(false)
-          setTimeout(checkHealth, 10000) // retry every 10s while waking up
-        }
+    const startTime = Date.now()
+    setServerStatus('checking')
+    setWarmingSeconds(0)
+
+    const clearTimers = () => {
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
+      if (warmingDelayRef.current !== null) {
+        clearTimeout(warmingDelayRef.current)
+        warmingDelayRef.current = null
+      }
+      if (elapsedTimerRef.current !== null) {
+        clearInterval(elapsedTimerRef.current)
+        elapsedTimerRef.current = null
+      }
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort()
+        activeControllerRef.current = null
       }
     }
+
+    // Show warming banner if initial check takes longer than 1.5s (typical cold start)
+    warmingDelayRef.current = window.setTimeout(() => {
+      if (!cancelled) {
+        setServerStatus((prev) => (prev === 'checking' ? 'warming' : prev))
+      }
+    }, WARMING_BANNER_DELAY_MS)
+
+    elapsedTimerRef.current = window.setInterval(() => {
+      if (!cancelled) {
+        setWarmingSeconds(Math.floor((Date.now() - startTime) / 1000))
+      }
+    }, 1000)
+
+    async function checkHealth() {
+      if (cancelled) return
+
+      const controller = new AbortController()
+      activeControllerRef.current = controller
+      const timeoutId = window.setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS)
+
+      try {
+        const res = await fetch(`${API_BASE}/api/health`, {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        clearTimeout(timeoutId)
+
+        if (cancelled) return
+
+        const contentType = res.headers.get('content-type') || ''
+        if (res.ok && contentType.includes('application/json')) {
+          const data = await res.json()
+          if (data?.status === 'ok') {
+            if (data?.geminiConfigured === false) {
+              clearTimers()
+              setServerStatus('misconfigured')
+              return
+            }
+            clearTimers()
+            setServerStatus('online')
+            return
+          }
+        }
+      } catch {
+        clearTimeout(timeoutId)
+        if (cancelled) return
+      }
+
+      const elapsed = Date.now() - startTime
+      if (elapsed >= MAX_WARMING_MS) {
+        clearTimers()
+        setServerStatus('offline')
+        return
+      }
+
+      setServerStatus('warming')
+      retryTimerRef.current = window.setTimeout(checkHealth, HEALTH_RETRY_DELAY_MS)
+    }
+
     checkHealth()
-    return () => { cancelled = true }
+
+    return () => {
+      cancelled = true
+      clearTimers()
+    }
+  }, [healthCheckNonce])
+
+  const handleRetryHealth = useCallback(() => {
+    setHealthCheckNonce((n) => n + 1)
   }, [])
 
   // === Submit handler ===
   const handleFileSelected = async (file: File) => {
     setIsAnalyzing(true)
+    setStreamChars(0)
     setError(null)
 
     const formData = new FormData()
@@ -88,13 +180,18 @@ export default function Upload() {
           const clonedRes = res.clone()
           errorData = await clonedRes.json()
         } catch {
-          errorData = { message: 'Server error occurred' }
+          errorData = { message: `Server returned status ${res.status}. Please try again.` }
         }
 
         if (errorData?.error === 'RATE_LIMITED') {
           throw new Error('AI service busy. Wait 30–60 seconds and retry.')
         }
         throw new Error(errorData?.message || 'Analysis failed.')
+      }
+
+      const contentType = res.headers.get('content-type') || ''
+      if (contentType.includes('text/html')) {
+        throw new Error('Backend endpoint returned HTML instead of analysis output. Check VITE_API_URL or backend server.')
       }
 
       const reader = res.body?.getReader()
@@ -106,9 +203,18 @@ export default function Upload() {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
-        fullText += decoder.decode(value, { stream: true })
-        setAnalysisResult(fullText)
+        const chunk = decoder.decode(value, { stream: true })
+        fullText += chunk
+        setStreamChars(fullText.length)
       }
+      fullText += decoder.decode()
+
+      if (!fullText.trim()) {
+        throw new Error('Analysis returned an empty response. Please try again.')
+      }
+
+      setServerStatus('online')
+      setAnalysisResult(fullText)
 
       const newHistoryItem = {
         id: Date.now().toString(),
@@ -142,8 +248,8 @@ export default function Upload() {
         err.message?.includes('NetworkError') ||
         err.message?.includes('Load failed')
       ) {
-        setError('Cannot reach the server. Make sure the backend is running (npm run server).')
-        setServerOnline(false)
+        setError('Cannot reach the backend server. Please wait for it to come online or retry connection.')
+        handleRetryHealth()
       } else {
         console.error('Analysis failed:', err)
         setError(err.message || 'Something went wrong.')
@@ -158,8 +264,12 @@ export default function Upload() {
     setError(null)
   }
 
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+
   // ── Show results when analysis is complete ──
-  if (analysisResult) {
+  if (analysisResult && !isAnalyzing) {
     return <AnalysisResults markdown={analysisResult} onReset={handleReset} />
   }
 
@@ -172,22 +282,23 @@ export default function Upload() {
       <Navbar />
 
       {/* Server Warming Up Banner */}
-      {serverOnline === false && (
+      {serverStatus === 'warming' && (
         <div
           className="relative z-20 mx-auto animate-fade-rise"
           style={{
-            maxWidth: '600px',
+            maxWidth: '620px',
             margin: '0 auto',
-            padding: '0.875rem 1.5rem',
-            backgroundColor: 'rgba(234, 179, 8, 0.06)',
-            border: '1px solid rgba(234, 179, 8, 0.25)',
+            padding: '0.875rem 1.25rem',
+            backgroundColor: 'rgba(234, 179, 8, 0.08)',
+            border: '1px solid rgba(234, 179, 8, 0.28)',
             borderRadius: '16px',
             textAlign: 'center',
             marginTop: '0.5rem',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            gap: '0.5rem',
+            flexWrap: 'wrap',
+            gap: '0.625rem',
           }}
         >
           {/* Spinner */}
@@ -199,8 +310,80 @@ export default function Upload() {
             <path d="M12 2a10 10 0 0 1 10 10" stroke="#A17800" strokeWidth="3" strokeLinecap="round" />
           </svg>
           <p style={{ fontSize: '0.8125rem', color: '#92620A', margin: 0 }}>
-            <strong>Backend warming up</strong> — this takes ~30 seconds on first load. Checking automatically…
+            <strong>Backend warming up</strong> ({warmingSeconds}s): cold start takes ~25–45 seconds on first load.
           </p>
+          <button
+            type="button"
+            onClick={handleRetryHealth}
+            className="cursor-pointer bg-transparent"
+            style={{
+              fontSize: '0.75rem',
+              fontWeight: 600,
+              color: '#92620A',
+              border: '1px solid rgba(146, 98, 10, 0.3)',
+              borderRadius: '9999px',
+              padding: '0.2rem 0.65rem',
+            }}
+          >
+            Check now
+          </button>
+        </div>
+      )}
+
+      {/* Server Offline / Misconfigured Banner */}
+      {(serverStatus === 'offline' || serverStatus === 'misconfigured') && (
+        <div
+          className="relative z-20 mx-auto animate-fade-rise"
+          style={{
+            maxWidth: '620px',
+            margin: '0 auto',
+            padding: '0.875rem 1.25rem',
+            backgroundColor: 'rgba(220, 38, 38, 0.06)',
+            border: '1px solid rgba(220, 38, 38, 0.2)',
+            borderRadius: '16px',
+            textAlign: 'center',
+            marginTop: '0.5rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexWrap: 'wrap',
+            gap: '0.625rem',
+          }}
+        >
+          <p style={{ fontSize: '0.8125rem', color: '#B91C1C', margin: 0 }}>
+            {serverStatus === 'misconfigured' ? (
+              <>
+                <strong>Backend configuration error:</strong> GEMINI_API_KEY is missing on the server.
+              </>
+            ) : isLocalHost && !API_BASE ? (
+              <>
+                <strong>Backend unreachable:</strong> start the local API server with{' '}
+                <code style={{ backgroundColor: 'rgba(220, 38, 38, 0.08)', padding: '0.1rem 0.35rem', borderRadius: '4px' }}>
+                  npm run server
+                </code>{' '}
+                and retry.
+              </>
+            ) : (
+              <>
+                <strong>Backend did not respond in time.</strong> The server may be restarting or unreachable.
+              </>
+            )}
+          </p>
+          <button
+            type="button"
+            onClick={handleRetryHealth}
+            className="cursor-pointer bg-transparent"
+            style={{
+              fontSize: '0.75rem',
+              fontWeight: 600,
+              color: '#B91C1C',
+              border: '1px solid rgba(185, 28, 28, 0.3)',
+              borderRadius: '9999px',
+              padding: '0.2rem 0.65rem',
+            }}
+          >
+            Retry connection
+          </button>
         </div>
       )}
 
@@ -305,13 +488,15 @@ export default function Upload() {
                 {/* Message */}
                 <div style={{ textAlign: 'center' }}>
                   <p className="font-display mb-2" style={{ fontSize: 'clamp(1.25rem, 4vw, 1.75rem)', color: '#000000', letterSpacing: '-0.5px' }}>
-                    🤖 Analyzing your exam papers...
+                    {streamChars > 0 ? 'Generating your exam strategy...' : 'Analyzing your exam papers...'}
                   </p>
                   <p style={{ fontSize: '0.875rem', color: '#000000', fontFamily: "'Inter', sans-serif", opacity: 0.5 }}>
-                    Running 7-layer deep analysis. This takes 30–90 seconds.
+                    {streamChars > 0
+                      ? `Streaming 7-layer report (${(streamChars / 1024).toFixed(1)} KB received)`
+                      : 'Running 7-layer deep analysis. This takes 30–90 seconds.'}
                   </p>
                   <p style={{ fontSize: '0.75rem', color: '#000000', fontFamily: "'Inter', sans-serif", opacity: 0.35, marginTop: '0.5rem' }}>
-                    Please don't close this tab.
+                    Please keep this tab open.
                   </p>
                 </div>
 

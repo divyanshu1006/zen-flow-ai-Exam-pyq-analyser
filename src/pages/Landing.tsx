@@ -1,8 +1,24 @@
+import { useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import Navbar from '../components/Navbar'
 import VideoBackground from '../components/VideoBackground'
 
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
+
 export default function Landing() {
+  // Pre-warm the backend on landing so cold starts finish sooner
+  useEffect(() => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 45000)
+    fetch(`${API_BASE}/api/health`, { signal: controller.signal })
+      .catch(() => {})
+      .finally(() => clearTimeout(timer))
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [])
+
   return (
     <div className="relative min-h-screen w-full overflow-hidden" style={{ backgroundColor: '#FFFFFF' }}>
       <VideoBackground />
