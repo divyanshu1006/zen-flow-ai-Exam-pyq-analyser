@@ -15,9 +15,13 @@ const WARMING_BANNER_DELAY_MS = 1500
 const MAX_WARMING_MS = 75000
 
 type ServerStatus = 'checking' | 'warming' | 'online' | 'offline' | 'misconfigured'
+type AnalysisPhase = 'waking' | 'analyzing' | 'streaming'
+
+const STREAM_ERROR_MARKER = '__ZENFLOW_ERROR__:'
 
 export default function Upload() {
   const [isAnalyzing, setIsAnalyzing] = useState(false)
+  const [analysisPhase, setAnalysisPhase] = useState<AnalysisPhase>('analyzing')
   const [streamChars, setStreamChars] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [analysisResult, setAnalysisResult] = useState<string | null>(null)
@@ -25,6 +29,9 @@ export default function Upload() {
   const [warmingSeconds, setWarmingSeconds] = useState(0)
   const [usageCount, setUsageCount] = useState(0)
   const [healthCheckNonce, setHealthCheckNonce] = useState(0)
+
+  const serverStatusRef = useRef<ServerStatus>('checking')
+  serverStatusRef.current = serverStatus
 
   const retryTimerRef = useRef<number | null>(null)
   const warmingDelayRef = useRef<number | null>(null)
@@ -153,74 +160,169 @@ export default function Upload() {
     setHealthCheckNonce((n) => n + 1)
   }, [])
 
+  const waitForBackendReady = useCallback(async (maxWaitMs = 60000): Promise<void> => {
+    const deadline = Date.now() + maxWaitMs
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now()
+      const controller = new AbortController()
+      const timeoutId = window.setTimeout(() => controller.abort(), Math.min(HEALTH_TIMEOUT_MS, Math.max(remaining, 1000)))
+      try {
+        const res = await fetch(`${API_BASE}/api/health`, {
+          signal: controller.signal,
+          cache: 'no-store',
+        })
+        clearTimeout(timeoutId)
+        const ct = res.headers.get('content-type') || ''
+        if (res.ok && ct.includes('application/json')) {
+          const data = await res.json()
+          if (data?.status === 'ok') {
+            if (data?.geminiConfigured === false) {
+              setServerStatus('misconfigured')
+              throw new Error('Backend configuration error: GEMINI_API_KEY is missing on the server.')
+            }
+            setServerStatus('online')
+            return
+          }
+        }
+      } catch (err: any) {
+        clearTimeout(timeoutId)
+        if (err?.message?.includes('GEMINI_API_KEY')) throw err
+      }
+      if (Date.now() < deadline) {
+        setServerStatus('warming')
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+      }
+    }
+    setServerStatus('offline')
+    throw new Error('Cannot reach the backend server. Please wait for it to come online or retry connection.')
+  }, [])
+
   // === Submit handler ===
   const handleFileSelected = async (file: File) => {
     setIsAnalyzing(true)
     setStreamChars(0)
     setError(null)
 
-    const formData = new FormData()
-    formData.append('pdf', file)
+    const uploadAndStream = async () => {
+      const formData = new FormData()
+      formData.append('pdf', file)
 
-    try {
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), 5 * 60 * 1000)
 
-      const res = await fetch(`${API_BASE}/api/analyze`, {
-        method: 'POST',
-        body: formData,
-        signal: controller.signal,
-      })
-      clearTimeout(timeout)
+      try {
+        const res = await fetch(`${API_BASE}/api/analyze`, {
+          method: 'POST',
+          body: formData,
+          signal: controller.signal,
+        })
+        clearTimeout(timeout)
 
-      if (!res.ok) {
-        // Since backend might still send JSON for errors, we try to parse it
-        let errorData
-        try {
-          const clonedRes = res.clone()
-          errorData = await clonedRes.json()
-        } catch {
-          errorData = { message: `Server returned status ${res.status}. Please try again.` }
+        if (!res.ok) {
+          let errorData
+          try {
+            const clonedRes = res.clone()
+            errorData = await clonedRes.json()
+          } catch {
+            errorData = { message: `Server returned status ${res.status}. Please try again.` }
+          }
+
+          if (res.status === 502 || res.status === 503 || res.status === 504) {
+            throw new Error('Failed to fetch')
+          }
+          if (errorData?.error === 'RATE_LIMITED') {
+            throw new Error('AI service busy. Wait 30–60 seconds and retry.')
+          }
+          throw new Error(errorData?.message || 'Analysis failed.')
         }
 
-        if (errorData?.error === 'RATE_LIMITED') {
-          throw new Error('AI service busy. Wait 30–60 seconds and retry.')
+        const contentType = res.headers.get('content-type') || ''
+        if (contentType.includes('text/html')) {
+          throw new Error('Backend endpoint returned HTML instead of analysis output. Check VITE_API_URL or backend server.')
         }
-        throw new Error(errorData?.message || 'Analysis failed.')
+
+        const reader = res.body?.getReader()
+        if (!reader) throw new Error('Failed to start response stream.')
+
+        const decoder = new TextDecoder()
+        let fullText = ''
+
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          const chunk = decoder.decode(value, { stream: true })
+          fullText += chunk
+          const trimmedLen = fullText.trim().length
+          if (trimmedLen > 0) {
+            setAnalysisPhase('streaming')
+            setStreamChars(trimmedLen)
+          }
+        }
+        fullText += decoder.decode()
+
+        const markerIdx = fullText.indexOf(STREAM_ERROR_MARKER)
+        if (markerIdx !== -1) {
+          const rawJson = fullText.slice(markerIdx + STREAM_ERROR_MARKER.length).trim()
+          let parsedMessage = 'An error occurred during analysis.'
+          try {
+            const parsed = JSON.parse(rawJson)
+            if (parsed?.error === 'RATE_LIMITED') {
+              parsedMessage = 'AI service busy. Wait 30–60 seconds and retry.'
+            } else if (parsed?.message) {
+              parsedMessage = parsed.message
+            }
+          } catch {
+            // Keep default message if sentinel JSON is truncated
+          }
+          throw new Error(parsedMessage)
+        }
+
+        const cleanedText = fullText.trim()
+        if (!cleanedText) {
+          throw new Error('Analysis returned an empty response. Please try again.')
+        }
+        return cleanedText
+      } catch (err) {
+        clearTimeout(timeout)
+        throw err
+      }
+    }
+
+    const isNetworkError = (err: any) =>
+      err?.message?.includes('Failed to fetch') ||
+      err?.message?.includes('NetworkError') ||
+      err?.message?.includes('Load failed')
+
+    try {
+      if (serverStatusRef.current !== 'online') {
+        setAnalysisPhase('waking')
+        await waitForBackendReady(60000)
       }
 
-      const contentType = res.headers.get('content-type') || ''
-      if (contentType.includes('text/html')) {
-        throw new Error('Backend endpoint returned HTML instead of analysis output. Check VITE_API_URL or backend server.')
-      }
-
-      const reader = res.body?.getReader()
-      if (!reader) throw new Error('Failed to start response stream.')
-
-      const decoder = new TextDecoder()
-      let fullText = ''
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const chunk = decoder.decode(value, { stream: true })
-        fullText += chunk
-        setStreamChars(fullText.length)
-      }
-      fullText += decoder.decode()
-
-      if (!fullText.trim()) {
-        throw new Error('Analysis returned an empty response. Please try again.')
+      setAnalysisPhase('analyzing')
+      let cleanedText: string
+      try {
+        cleanedText = await uploadAndStream()
+      } catch (err: any) {
+        if (isNetworkError(err)) {
+          setAnalysisPhase('waking')
+          setServerStatus('warming')
+          await waitForBackendReady(45000)
+          setAnalysisPhase('analyzing')
+          cleanedText = await uploadAndStream()
+        } else {
+          throw err
+        }
       }
 
       setServerStatus('online')
-      setAnalysisResult(fullText)
+      setAnalysisResult(cleanedText)
 
       const newHistoryItem = {
         id: Date.now().toString(),
         filename: file.name,
         date: new Date().toISOString(),
-        content: fullText,
+        content: cleanedText,
       }
       
       const existingHistoryStr = localStorage.getItem('zenflow_result_history')
@@ -243,11 +345,7 @@ export default function Upload() {
     } catch (err: any) {
       if (err.name === 'AbortError') {
         setError('Analysis took too long (over 5 minutes). Try a smaller or clearer PDF.')
-      } else if (
-        err.message?.includes('Failed to fetch') ||
-        err.message?.includes('NetworkError') ||
-        err.message?.includes('Load failed')
-      ) {
+      } else if (isNetworkError(err)) {
         setError('Cannot reach the backend server. Please wait for it to come online or retry connection.')
         handleRetryHealth()
       } else {
@@ -488,12 +586,18 @@ export default function Upload() {
                 {/* Message */}
                 <div style={{ textAlign: 'center' }}>
                   <p className="font-display mb-2" style={{ fontSize: 'clamp(1.25rem, 4vw, 1.75rem)', color: '#000000', letterSpacing: '-0.5px' }}>
-                    {streamChars > 0 ? 'Generating your exam strategy...' : 'Analyzing your exam papers...'}
+                    {analysisPhase === 'waking'
+                      ? 'Waking up backend server...'
+                      : analysisPhase === 'streaming'
+                        ? 'Generating your exam strategy...'
+                        : 'Analyzing your exam papers...'}
                   </p>
                   <p style={{ fontSize: '0.875rem', color: '#000000', fontFamily: "'Inter', sans-serif", opacity: 0.5 }}>
-                    {streamChars > 0
-                      ? `Streaming 7-layer report (${(streamChars / 1024).toFixed(1)} KB received)`
-                      : 'Running 7-layer deep analysis. This takes 30–90 seconds.'}
+                    {analysisPhase === 'waking'
+                      ? 'Cold start takes ~25–45 seconds. Your upload will start automatically.'
+                      : analysisPhase === 'streaming'
+                        ? `Streaming 7-layer report (${(streamChars / 1024).toFixed(1)} KB received)`
+                        : 'Running 7-layer deep analysis. This takes 30–90 seconds.'}
                   </p>
                   <p style={{ fontSize: '0.75rem', color: '#000000', fontFamily: "'Inter', sans-serif", opacity: 0.35, marginTop: '0.5rem' }}>
                     Please keep this tab open.

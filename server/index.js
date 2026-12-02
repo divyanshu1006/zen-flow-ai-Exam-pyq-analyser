@@ -380,7 +380,9 @@ const upload = multer({
   }),
   limits: { fileSize: 100 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    if (file.mimetype === 'application/pdf') {
+    const isPdfMime = file.mimetype === 'application/pdf' || file.mimetype === 'application/x-pdf'
+    const isPdfExt = file.originalname?.toLowerCase().endsWith('.pdf')
+    if (isPdfMime || (file.mimetype === 'application/octet-stream' && isPdfExt)) {
       cb(null, true)
     } else {
       cb(new Error('Only PDF files are allowed'))
@@ -482,10 +484,30 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
   let uploadResult;
   let chunkPaths = [];
   let uploadedFiles = [];
+  let heartbeatTimer = null;
+
+  const stopHeartbeat = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = null
+    }
+  }
 
   try {
     const fileSizeMB = req.file.size / (1024 * 1024)
     console.log(`📄 Received PDF: ${req.file.originalname} (${fileSizeMB.toFixed(1)} MB)`)
+
+    // Flush streaming headers immediately and send whitespace heartbeats so
+    // reverse proxies (Render/Cloudflare 100s idle limit) never drop slow PDF uploads.
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-cache')
+    res.setHeader('Transfer-Encoding', 'chunked')
+    res.flushHeaders?.()
+    heartbeatTimer = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(' ')
+      }
+    }, 10000)
 
     let resultStream;
     const isLargeFile = req.file.size > 50 * 1024 * 1024; // 50MB
@@ -626,11 +648,7 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
       })
     }
 
-    // Now set up streaming response to the client
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8')
-    res.setHeader('Cache-Control', 'no-cache')
-    res.setHeader('Transfer-Encoding', 'chunked')
-    res.flushHeaders?.()
+    stopHeartbeat()
 
     for await (const chunk of resultStream) {
       if (chunk.text) {
@@ -664,6 +682,7 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
 
 
   } catch (err) {
+    stopHeartbeat()
     console.error('Analysis error:', err.message)
 
     if (req.file && req.file.path) {
@@ -685,25 +704,36 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
       } catch (_) {}
     }
 
-    if (res.headersSent) {
-      res.end()
-      return
+    let statusCode = 500
+    let errorPayload = {
+      error: 'ANALYSIS_FAILED',
+      message: 'An internal server error occurred during analysis.',
     }
 
     if (err.message === 'FILE_TOO_LARGE_AND_SCANNED') {
       const sizeStr = req.file ? `${(req.file.size / (1024 * 1024)).toFixed(1)} MB` : 'exceeding 50 MB'
-      return res.status(413).json({
+      statusCode = 413
+      errorPayload = {
         error: 'FILE_TOO_LARGE',
-        message: `This PDF file (${sizeStr}) exceeds the 50 MB limit for single files. Since this is a scanned document (containing no selectable text), we cannot extract the text. Please compress the PDF to under 50 MB and try again.`
-      })
+        message: `This PDF file (${sizeStr}) exceeds the 50 MB limit for single files. Since this is a scanned document (containing no selectable text), we cannot extract the text. Please compress the PDF to under 50 MB and try again.`,
+      }
+    } else if (err?.status === 429 || err?.message?.includes('429')) {
+      statusCode = 429
+      errorPayload = {
+        error: 'RATE_LIMITED',
+        message: 'AI service is busy. Wait 30–60 seconds and try again.',
+      }
     }
 
-    if (err?.status === 429 || err?.message?.includes('429')) {
-      return res.status(429).json({ error: 'RATE_LIMITED', message: 'AI service is busy. Wait 30–60 seconds and try again.' })
+    if (res.headersSent) {
+      if (!res.writableEnded) {
+        res.write(`\n__ZENFLOW_ERROR__:${JSON.stringify(errorPayload)}\n`)
+        res.end()
+      }
+      return
     }
-    
-    // Do not leak stack traces or internal messages in production
-    return res.status(500).json({ error: 'ANALYSIS_FAILED', message: 'An internal server error occurred during analysis.' })
+
+    return res.status(statusCode).json(errorPayload)
   }
 })
 
@@ -715,9 +745,17 @@ app.get('/api/health', (req, res) => {
   })
 })
 
-app.listen(PORT, () => {
+app.use((err, req, res, next) => {
+  console.error('Unhandled server error:', err.message)
+  if (res.headersSent) return next(err)
+  res.status(500).json({ error: 'INTERNAL_ERROR', message: 'An unexpected server error occurred.' })
+})
+
+const server = app.listen(PORT, () => {
   console.log(`\n🚀 Exam Ace AI Server running on http://localhost:${PORT}`)
   console.log(`   POST /api/analyze  — Upload PDF for Gemini analysis`)
   console.log(`   GET  /api/health   — Health check`)
   console.log(`\n   ✅ GEMINI_API_KEY loaded successfully\n`)
 })
+server.requestTimeout = 10 * 60 * 1000
+server.headersTimeout = 60 * 1000
