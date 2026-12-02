@@ -3,17 +3,20 @@ import { Link } from 'react-router-dom'
 import Navbar from '../components/Navbar'
 import VideoBackground from '../components/VideoBackground'
 import AnalysisResults from '../components/AnalysisResults'
+import RoadmapResults from '../components/RoadmapResults'
 
 interface HistoryItem {
   id: string
   filename: string
   date: string
-  content: string
+  content?: string
+  roadmap?: string
+  fullReport?: string
 }
 
 export default function Result() {
   const [history, setHistory] = useState<HistoryItem[]>([])
-  const [activeResult, setActiveResult] = useState<string | null>(null)
+  const [activeItem, setActiveItem] = useState<HistoryItem | null>(null)
 
   useEffect(() => {
     // Migrate old result if it exists
@@ -52,8 +55,24 @@ export default function Result() {
     }
   }
 
-  if (activeResult) {
-    return <AnalysisResults markdown={activeResult} onReset={() => setActiveResult(null)} />
+  if (activeItem) {
+    if (activeItem.roadmap) {
+      return (
+        <RoadmapResults
+          roadmap={activeItem.roadmap}
+          fullReport={activeItem.fullReport}
+          filename={activeItem.filename}
+          reportId={activeItem.id}
+          onReset={() => setActiveItem(null)}
+        />
+      )
+    }
+    return (
+      <AnalysisResults
+        markdown={activeItem.fullReport || activeItem.content || ''}
+        onReset={() => setActiveItem(null)}
+      />
+    )
   }
 
   return (
@@ -159,7 +178,7 @@ export default function Result() {
               >
                 <div 
                   className="cursor-pointer flex-1 mb-4" 
-                  onClick={() => setActiveResult(item.content)}
+                  onClick={() => setActiveItem(item)}
                 >
                   <p className="font-display line-clamp-2" style={{ fontSize: '1.25rem', margin: '0 0 0.5rem', color: '#111', lineHeight: 1.2 }}>
                     {item.filename}
@@ -173,7 +192,7 @@ export default function Result() {
                 </div>
                 <div className="flex items-center justify-between mt-auto">
                   <button
-                    onClick={() => setActiveResult(item.content)}
+                    onClick={() => setActiveItem(item)}
                     className="cursor-pointer transition-colors"
                     style={{
                       padding: '0.6rem 1.25rem',
@@ -188,7 +207,7 @@ export default function Result() {
                     onMouseEnter={e => e.currentTarget.style.backgroundColor = '#333'}
                     onMouseLeave={e => e.currentTarget.style.backgroundColor = '#111'}
                   >
-                    View Analysis
+                    {item.roadmap ? 'View Roadmap' : 'View Analysis'}
                   </button>
                   <button
                     onClick={(e) => {

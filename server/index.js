@@ -316,6 +316,24 @@ For every unit, analyze questions that appeared **only once** and find the exami
 - ❌ Never recommend skipping a topic that is the **only source for an entire unit**
 - ❌ Never mix **observed patterns** with **predictions** — label them separately always`
 
+const EXAM_ROADMAP_PROMPT = `ROLE: You are my exam coach. Use ONLY the 7-layer analysis above. Don't redo it.
+
+TASK: Give me a roadmap to finish the syllabus as fast as possible with maximum marks. I've done the basics, so tell me exactly what to prepare, in order. No dates, hours or timetable.
+
+OUTPUT (one table, ordered from first to last):
+Step | Unit | Topic | What to prepare (the exact question from the PYQs, with year + Q no., or the exact concept, formula, diagram or derivation) | Marks it's worth | Priority (P1/P2/P3)
+
+RULES
+- Order by marks value × recency weight, highest first.
+- Where a repeat question exists, name that exact question. Where only a concept repeats, name the concept and the most likely question type.
+- Use the sub-part patterns, e.g. "Part (a) is always a definition: learn it word for word."
+- Group topics from the same unit that connect, so I study them together.
+- Put Bucket 1 topics at the end with "glance only" and what to glance at.
+- Leave out Bucket 0 topics. Show them in a short "Skip" list at the bottom with the marks at risk.
+- Label each line [OBSERVED] or [PREDICTION].
+- At the end, add one line: total marks secured by following this roadmap.
+- Keep it concise: no explanations beyond one line per row.`
+
 const app = express()
 const PORT = process.env.PORT || 3001
 
@@ -485,6 +503,13 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
   let chunkPaths = [];
   let uploadedFiles = [];
   let heartbeatTimer = null;
+  let cleanedUp = false;
+
+  const writeEvent = (payload) => {
+    if (!res.writableEnded) {
+      res.write(JSON.stringify(payload) + '\n')
+    }
+  }
 
   const stopHeartbeat = () => {
     if (heartbeatTimer) {
@@ -493,20 +518,47 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
     }
   }
 
+  const cleanupTempFiles = async () => {
+    if (cleanedUp) return
+    cleanedUp = true
+
+    if (req.file && req.file.path) {
+      fs.unlink(req.file.path, () => {})
+    }
+    for (const chunkPath of chunkPaths) {
+      fs.unlink(chunkPath, () => {})
+    }
+    if (uploadResult && uploadResult.name) {
+      try {
+        await ai.files.delete({ name: uploadResult.name })
+        console.log('🧹 Cleaned up original file from Gemini Files API')
+      } catch (cleanupErr) {
+        console.warn('⚠️ Non-critical cleanup error:', cleanupErr.message)
+      }
+    }
+    for (const file of uploadedFiles) {
+      try {
+        await ai.files.delete({ name: file.name })
+        console.log(`🧹 Cleaned up chunk ${file.name} from Gemini Files API`)
+      } catch (cleanupErr) {
+        console.warn(`⚠️ Non-critical cleanup error for ${file.name}:`, cleanupErr.message)
+      }
+    }
+  }
+
   try {
     const fileSizeMB = req.file.size / (1024 * 1024)
     console.log(`📄 Received PDF: ${req.file.originalname} (${fileSizeMB.toFixed(1)} MB)`)
 
-    // Flush streaming headers immediately and send whitespace heartbeats so
-    // reverse proxies (Render/Cloudflare 100s idle limit) never drop slow PDF uploads.
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+    // Flush NDJSON headers immediately and emit heartbeats so reverse proxies
+    // (Render/Cloudflare 100s idle limit) stay open across both Gemini stages.
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
     res.setHeader('Cache-Control', 'no-cache')
     res.setHeader('Transfer-Encoding', 'chunked')
     res.flushHeaders?.()
+    writeEvent({ type: 'stage', stage: 'layer7', chars: 0 })
     heartbeatTimer = setInterval(() => {
-      if (!res.writableEnded) {
-        res.write(' ')
-      }
+      writeEvent({ type: 'heartbeat' })
     }, 10000)
 
     let resultStream;
@@ -648,61 +700,83 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
       })
     }
 
-    stopHeartbeat()
-
+    // Stage 1: collect full 7-layer analysis
+    let fullReport = ''
+    let lastStageEmit = 0
     for await (const chunk of resultStream) {
       if (chunk.text) {
-        res.write(chunk.text)
+        fullReport += chunk.text
+        const now = Date.now()
+        if (now - lastStageEmit >= 750) {
+          lastStageEmit = now
+          writeEvent({ type: 'stage', stage: 'layer7', chars: fullReport.length })
+        }
       }
     }
+
+    const cleanedReport = fullReport.trim()
+    if (!cleanedReport) {
+      throw new Error('EMPTY_ANALYSIS')
+    }
+    writeEvent({ type: 'stage', stage: 'layer7', chars: cleanedReport.length })
+
+    // Free uploaded PDF files immediately after Stage 1 finishes
+    await cleanupTempFiles()
+
+    // Stage 2: pass the 7-layer report into the Exam Coach Roadmap prompt
+    console.log('🎯 Running Stage 2 (Exam Coach Roadmap)...')
+    writeEvent({ type: 'stage', stage: 'roadmap', chars: 0 })
+
+    const roadmapStream = await ai.models.generateContentStream({
+      model: 'gemini-2.5-flash',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `7-LAYER ANALYSIS REPORT:\n\n${cleanedReport}\n\n---\n\n${EXAM_ROADMAP_PROMPT}`,
+            },
+          ],
+        },
+      ],
+      config: {
+        temperature: 0.1,
+        maxOutputTokens: 32768,
+      },
+    })
+
+    let roadmapText = ''
+    lastStageEmit = 0
+    for await (const chunk of roadmapStream) {
+      if (chunk.text) {
+        roadmapText += chunk.text
+        const now = Date.now()
+        if (now - lastStageEmit >= 750) {
+          lastStageEmit = now
+          writeEvent({ type: 'stage', stage: 'roadmap', chars: roadmapText.length })
+        }
+      }
+    }
+
+    const cleanedRoadmap = roadmapText.trim()
+    if (!cleanedRoadmap) {
+      throw new Error('EMPTY_ROADMAP')
+    }
+
+    stopHeartbeat()
+    writeEvent({
+      type: 'complete',
+      roadmap: cleanedRoadmap,
+      fullReport: cleanedReport,
+    })
     res.end()
-
-    // Cleanups
-    fs.unlink(req.file.path, () => {})
-    for (const chunkPath of chunkPaths) {
-      fs.unlink(chunkPath, () => {})
-    }
-    if (uploadResult && uploadResult.name) {
-      try {
-        await ai.files.delete({ name: uploadResult.name })
-        console.log('🧹 Cleaned up original file from Gemini Files API')
-      } catch (cleanupErr) {
-        console.warn('⚠️ Non-critical cleanup error:', cleanupErr.message)
-      }
-    }
-    for (const file of uploadedFiles) {
-      try {
-        await ai.files.delete({ name: file.name })
-        console.log(`🧹 Cleaned up chunk ${file.name} from Gemini Files API`)
-      } catch (cleanupErr) {
-        console.warn(`⚠️ Non-critical cleanup error for ${file.name}:`, cleanupErr.message)
-      }
-    }
-    console.log('✅ Analysis complete')
-
+    console.log('✅ 2-stage analysis & roadmap complete')
 
   } catch (err) {
     stopHeartbeat()
     console.error('Analysis error:', err.message)
 
-    if (req.file && req.file.path) {
-      fs.unlink(req.file.path, () => {})
-    }
-    for (const chunkPath of chunkPaths) {
-      try {
-        fs.unlinkSync(chunkPath)
-      } catch (_) {}
-    }
-    if (uploadResult && uploadResult.name) {
-      try {
-        await ai.files.delete({ name: uploadResult.name })
-      } catch (_) {}
-    }
-    for (const file of uploadedFiles) {
-      try {
-        await ai.files.delete({ name: file.name })
-      } catch (_) {}
-    }
+    await cleanupTempFiles()
 
     let statusCode = 500
     let errorPayload = {
@@ -717,6 +791,11 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
         error: 'FILE_TOO_LARGE',
         message: `This PDF file (${sizeStr}) exceeds the 50 MB limit for single files. Since this is a scanned document (containing no selectable text), we cannot extract the text. Please compress the PDF to under 50 MB and try again.`,
       }
+    } else if (err.message === 'EMPTY_ANALYSIS' || err.message === 'EMPTY_ROADMAP') {
+      errorPayload = {
+        error: 'EMPTY_RESPONSE',
+        message: 'Analysis returned an empty response. Please try again.',
+      }
     } else if (err?.status === 429 || err?.message?.includes('429')) {
       statusCode = 429
       errorPayload = {
@@ -727,7 +806,7 @@ app.post('/api/analyze', analyzeLimiter, (req, res, next) => {
 
     if (res.headersSent) {
       if (!res.writableEnded) {
-        res.write(`\n__ZENFLOW_ERROR__:${JSON.stringify(errorPayload)}\n`)
+        writeEvent({ type: 'error', ...errorPayload })
         res.end()
       }
       return

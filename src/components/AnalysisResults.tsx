@@ -9,6 +9,9 @@ import Navbar from './Navbar'
 interface AnalysisResultsProps {
   markdown: string
   onReset: () => void
+  onBackToRoadmap?: () => void
+  onDownloadPdf?: () => void
+  isDownloadingPdf?: boolean
 }
 
 interface Section {
@@ -461,7 +464,13 @@ function StatCard({ label, value, color, icon, delay }: {
 /* ───────────────────────────────────────────────────
    MAIN COMPONENT
    ─────────────────────────────────────────────────── */
-export default function AnalysisResults({ markdown, onReset }: AnalysisResultsProps) {
+export default function AnalysisResults({
+  markdown,
+  onReset,
+  onBackToRoadmap,
+  onDownloadPdf,
+  isDownloadingPdf = false,
+}: AnalysisResultsProps) {
   const sections = useMemo(() => splitMarkdownIntoSections(markdown), [markdown])
   const summary = useMemo(() => parseSummaryStats(sections), [sections])
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null)
@@ -586,23 +595,61 @@ export default function AnalysisResults({ markdown, onReset }: AnalysisResultsPr
             <p style={{ fontSize: '0.8rem', color: '#999', marginTop: '0.5rem', fontFamily: "'Inter', sans-serif" }}>
               7-layer deep analysis · click on any tile to expand and read
             </p>
-            <button
-              onClick={onReset}
-              className="cursor-pointer transition-all duration-200 hover:scale-[1.03]"
-              style={{
-                marginTop: '1rem',
-                color: '#000',
-                fontFamily: "'Inter', sans-serif",
-                fontSize: '0.8rem',
-                fontWeight: 500,
-                border: '1px solid rgba(0, 0, 0, 0.15)',
-                padding: '0.5rem 1.5rem',
-                borderRadius: '9999px',
-                background: 'transparent',
-              }}
-            >
-              ← Analyze Another PDF
-            </button>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '0.65rem', marginTop: '1rem' }}>
+              {onBackToRoadmap && (
+                <button
+                  onClick={onBackToRoadmap}
+                  className="cursor-pointer transition-all duration-200 hover:scale-[1.03]"
+                  style={{
+                    color: '#FFFFFF',
+                    backgroundColor: '#111827',
+                    fontFamily: "'Inter', sans-serif",
+                    fontSize: '0.8rem',
+                    fontWeight: 600,
+                    border: 'none',
+                    padding: '0.5rem 1.35rem',
+                    borderRadius: '9999px',
+                  }}
+                >
+                  ← Back to Study Roadmap
+                </button>
+              )}
+              {onDownloadPdf && (
+                <button
+                  onClick={onDownloadPdf}
+                  disabled={isDownloadingPdf}
+                  className="cursor-pointer transition-all duration-200 hover:scale-[1.03] disabled:opacity-60"
+                  style={{
+                    color: '#FFFFFF',
+                    backgroundColor: '#1D4ED8',
+                    fontFamily: "'Inter', sans-serif",
+                    fontSize: '0.8rem',
+                    fontWeight: 600,
+                    border: 'none',
+                    padding: '0.5rem 1.35rem',
+                    borderRadius: '9999px',
+                  }}
+                >
+                  {isDownloadingPdf ? 'Preparing PDF...' : 'Download Full Report (PDF)'}
+                </button>
+              )}
+              <button
+                onClick={onReset}
+                className="cursor-pointer transition-all duration-200 hover:scale-[1.03]"
+                style={{
+                  color: '#000',
+                  fontFamily: "'Inter', sans-serif",
+                  fontSize: '0.8rem',
+                  fontWeight: 500,
+                  border: '1px solid rgba(0, 0, 0, 0.15)',
+                  padding: '0.5rem 1.5rem',
+                  borderRadius: '9999px',
+                  background: 'transparent',
+                }}
+              >
+                ← Analyze Another PDF
+              </button>
+            </div>
           </div>
 
           {/* ── Summary Stats ── */}

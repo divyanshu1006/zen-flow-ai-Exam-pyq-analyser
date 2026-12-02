@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import Navbar from '../components/Navbar'
 import VideoBackground from '../components/VideoBackground'
 import FileUploader from '../components/FileUploader'
-import AnalysisResults from '../components/AnalysisResults'
+import RoadmapResults from '../components/RoadmapResults'
 import LimitBar from '../components/LimitBar'
 
 // In production, VITE_API_URL points to the Render backend.
@@ -15,16 +15,21 @@ const WARMING_BANNER_DELAY_MS = 1500
 const MAX_WARMING_MS = 75000
 
 type ServerStatus = 'checking' | 'warming' | 'online' | 'offline' | 'misconfigured'
-type AnalysisPhase = 'waking' | 'analyzing' | 'streaming'
+type AnalysisPhase = 'waking' | 'layer7' | 'roadmap'
 
-const STREAM_ERROR_MARKER = '__ZENFLOW_ERROR__:'
+interface CompletedAnalysis {
+  id: string
+  filename: string
+  roadmap: string
+  fullReport: string
+}
 
 export default function Upload() {
   const [isAnalyzing, setIsAnalyzing] = useState(false)
-  const [analysisPhase, setAnalysisPhase] = useState<AnalysisPhase>('analyzing')
+  const [analysisPhase, setAnalysisPhase] = useState<AnalysisPhase>('layer7')
   const [streamChars, setStreamChars] = useState(0)
   const [error, setError] = useState<string | null>(null)
-  const [analysisResult, setAnalysisResult] = useState<string | null>(null)
+  const [analysisResult, setAnalysisResult] = useState<CompletedAnalysis | null>(null)
   const [serverStatus, setServerStatus] = useState<ServerStatus>('checking')
   const [warmingSeconds, setWarmingSeconds] = useState(0)
   const [usageCount, setUsageCount] = useState(0)
@@ -245,43 +250,56 @@ export default function Upload() {
         if (!reader) throw new Error('Failed to start response stream.')
 
         const decoder = new TextDecoder()
-        let fullText = ''
+        let lineBuffer = ''
+        const completedRef: { current: { roadmap: string; fullReport: string } | null } = { current: null }
+
+        const processLine = (rawLine: string) => {
+          const line = rawLine.trim()
+          if (!line) return
+
+          const event = JSON.parse(line)
+          if (event.type === 'heartbeat') return
+          if (event.type === 'stage') {
+            if (event.stage === 'layer7' || event.stage === 'roadmap') {
+              setAnalysisPhase(event.stage)
+              setStreamChars(typeof event.chars === 'number' ? event.chars : 0)
+            }
+            return
+          }
+          if (event.type === 'error') {
+            if (event.error === 'RATE_LIMITED') {
+              throw new Error('AI service busy. Wait 30–60 seconds and retry.')
+            }
+            throw new Error(event.message || 'An error occurred during analysis.')
+          }
+          if (event.type === 'complete') {
+            completedRef.current = {
+              roadmap: String(event.roadmap || '').trim(),
+              fullReport: String(event.fullReport || '').trim(),
+            }
+          }
+        }
 
         while (true) {
           const { done, value } = await reader.read()
           if (done) break
-          const chunk = decoder.decode(value, { stream: true })
-          fullText += chunk
-          const trimmedLen = fullText.trim().length
-          if (trimmedLen > 0) {
-            setAnalysisPhase('streaming')
-            setStreamChars(trimmedLen)
+          lineBuffer += decoder.decode(value, { stream: true })
+          const lines = lineBuffer.split('\n')
+          lineBuffer = lines.pop() ?? ''
+          for (const line of lines) {
+            processLine(line)
           }
         }
-        fullText += decoder.decode()
-
-        const markerIdx = fullText.indexOf(STREAM_ERROR_MARKER)
-        if (markerIdx !== -1) {
-          const rawJson = fullText.slice(markerIdx + STREAM_ERROR_MARKER.length).trim()
-          let parsedMessage = 'An error occurred during analysis.'
-          try {
-            const parsed = JSON.parse(rawJson)
-            if (parsed?.error === 'RATE_LIMITED') {
-              parsedMessage = 'AI service busy. Wait 30–60 seconds and retry.'
-            } else if (parsed?.message) {
-              parsedMessage = parsed.message
-            }
-          } catch {
-            // Keep default message if sentinel JSON is truncated
-          }
-          throw new Error(parsedMessage)
+        lineBuffer += decoder.decode()
+        if (lineBuffer.trim()) {
+          processLine(lineBuffer)
         }
 
-        const cleanedText = fullText.trim()
-        if (!cleanedText) {
-          throw new Error('Analysis returned an empty response. Please try again.')
+        const completedPayload = completedRef.current
+        if (!completedPayload || !completedPayload.roadmap || !completedPayload.fullReport) {
+          throw new Error('Analysis returned an incomplete response. Please try again.')
         }
-        return cleanedText
+        return completedPayload
       } catch (err) {
         clearTimeout(timeout)
         throw err
@@ -299,30 +317,38 @@ export default function Upload() {
         await waitForBackendReady(60000)
       }
 
-      setAnalysisPhase('analyzing')
-      let cleanedText: string
+      setAnalysisPhase('layer7')
+      let resultPayload: { roadmap: string; fullReport: string }
       try {
-        cleanedText = await uploadAndStream()
+        resultPayload = await uploadAndStream()
       } catch (err: any) {
         if (isNetworkError(err)) {
           setAnalysisPhase('waking')
           setServerStatus('warming')
           await waitForBackendReady(45000)
-          setAnalysisPhase('analyzing')
-          cleanedText = await uploadAndStream()
+          setAnalysisPhase('layer7')
+          resultPayload = await uploadAndStream()
         } else {
           throw err
         }
       }
 
+      const itemId = Date.now().toString()
       setServerStatus('online')
-      setAnalysisResult(cleanedText)
+      setAnalysisResult({
+        id: itemId,
+        filename: file.name,
+        roadmap: resultPayload.roadmap,
+        fullReport: resultPayload.fullReport,
+      })
 
       const newHistoryItem = {
-        id: Date.now().toString(),
+        id: itemId,
         filename: file.name,
         date: new Date().toISOString(),
-        content: cleanedText,
+        roadmap: resultPayload.roadmap,
+        fullReport: resultPayload.fullReport,
+        content: resultPayload.roadmap,
       }
       
       const existingHistoryStr = localStorage.getItem('zenflow_result_history')
@@ -368,7 +394,15 @@ export default function Upload() {
 
   // ── Show results when analysis is complete ──
   if (analysisResult && !isAnalyzing) {
-    return <AnalysisResults markdown={analysisResult} onReset={handleReset} />
+    return (
+      <RoadmapResults
+        roadmap={analysisResult.roadmap}
+        fullReport={analysisResult.fullReport}
+        filename={analysisResult.filename}
+        reportId={analysisResult.id}
+        onReset={handleReset}
+      />
+    )
   }
 
   return (
@@ -588,16 +622,16 @@ export default function Upload() {
                   <p className="font-display mb-2" style={{ fontSize: 'clamp(1.25rem, 4vw, 1.75rem)', color: '#000000', letterSpacing: '-0.5px' }}>
                     {analysisPhase === 'waking'
                       ? 'Waking up backend server...'
-                      : analysisPhase === 'streaming'
-                        ? 'Generating your exam strategy...'
-                        : 'Analyzing your exam papers...'}
+                      : analysisPhase === 'roadmap'
+                        ? 'Building your study roadmap...'
+                        : 'Running 7-layer PYQ analysis...'}
                   </p>
                   <p style={{ fontSize: '0.875rem', color: '#000000', fontFamily: "'Inter', sans-serif", opacity: 0.5 }}>
                     {analysisPhase === 'waking'
                       ? 'Cold start takes ~25–45 seconds. Your upload will start automatically.'
-                      : analysisPhase === 'streaming'
-                        ? `Streaming 7-layer report (${(streamChars / 1024).toFixed(1)} KB received)`
-                        : 'Running 7-layer deep analysis. This takes 30–90 seconds.'}
+                      : analysisPhase === 'roadmap'
+                        ? `Step 2 of 2: Turning 7-layer report into your ordered plan${streamChars > 0 ? ` (${(streamChars / 1024).toFixed(1)} KB)` : '...'}`
+                        : `Step 1 of 2: Extracting repeats, marks weight, and patterns${streamChars > 0 ? ` (${(streamChars / 1024).toFixed(1)} KB)` : '...'}`}
                   </p>
                   <p style={{ fontSize: '0.75rem', color: '#000000', fontFamily: "'Inter', sans-serif", opacity: 0.35, marginTop: '0.5rem' }}>
                     Please keep this tab open.
