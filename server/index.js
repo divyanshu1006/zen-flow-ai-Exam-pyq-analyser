@@ -371,6 +371,11 @@ app.use(cors({
 
 app.use(express.json())
 
+app.use('/api', (req, res, next) => {
+  console.log(`➡️  ${req.method} ${req.originalUrl} (origin: ${req.headers.origin || 'same-origin/proxy'})`)
+  next()
+})
+
 // Daily rate limiting for analysis
 const analyzeLimiter = rateLimit({
   windowMs: 24 * 60 * 60 * 1000, // 24 hours

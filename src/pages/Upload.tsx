@@ -134,6 +134,9 @@ export default function Upload() {
             }
             clearTimers()
             setServerStatus('online')
+            setError((prev) =>
+              prev && prev.includes('Cannot reach the backend server') ? null : prev,
+            )
             return
           }
         }
@@ -144,8 +147,8 @@ export default function Upload() {
 
       const elapsed = Date.now() - startTime
       if (elapsed >= MAX_WARMING_MS) {
-        clearTimers()
         setServerStatus('offline')
+        retryTimerRef.current = window.setTimeout(checkHealth, 10000)
         return
       }
 
